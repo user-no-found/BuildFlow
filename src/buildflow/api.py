@@ -67,11 +67,13 @@ def _owned_directory(root: Path, name: str) -> Path:
 
 def build(project_path: Path | str | Project, *, steps=None, artifacts=None,
           metadata=None, ui=None, build_version=None, next_version=False,
-          installed_version=None, configure=None, channel=None) -> BuildResult:
+          installed_version=None, configure=None, channel=None, prepare=None) -> BuildResult:
     """Select a version under lock, execute actions and publish verified files.
 
     ``steps`` overrides declarative commands. ``artifacts`` may be a list or a
-    callable evaluated after all steps. Both receive the same project context.
+    callable evaluated after all steps. ``prepare(context)`` runs once before
+    the build banner and steps, and must return None. Both callbacks and steps
+    receive the same project context.
     """
     tool_version = version()
     project = load_project(project_path.path if isinstance(project_path, Project) else project_path, tool_version)
@@ -88,11 +90,12 @@ def build(project_path: Path | str | Project, *, steps=None, artifacts=None,
             project = load_project(project.path, tool_version)
         if configure is not None:
             configuration = configure(project)
-            if not isinstance(configuration, dict) or set(configuration) - {"steps", "artifacts", "metadata"}:
-                raise BuildError("configure 必须返回 steps/artifacts/metadata 配置对象")
+            if not isinstance(configuration, dict) or set(configuration) - {"steps", "artifacts", "metadata", "prepare"}:
+                raise BuildError("configure 必须返回 steps/artifacts/metadata/prepare 配置对象")
             steps = configuration.get("steps", steps)
             artifacts = configuration.get("artifacts", artifacts)
             metadata = {**(metadata or {}), **configuration.get("metadata", {})}
+            prepare = configuration.get("prepare", prepare)
         plan = list(steps) if steps is not None else declared_steps(project)
         if not all(isinstance(step, Step) and step.name and callable(step.action) for step in plan):
             raise BuildError("步骤必须是有名称和 action 的 Step")
@@ -112,6 +115,11 @@ def build(project_path: Path | str | Project, *, steps=None, artifacts=None,
                     previous[signum] = signal.signal(signum, cancel)
             try:
                 started = time.monotonic()
+                if prepare is not None:
+                    if not callable(prepare):
+                        raise BuildError("prepare 必须为 None 或 callable(ctx)->None")
+                    if prepare(context) is not None:
+                        raise BuildError("prepare(ctx) 必须返回 None")
                 sink({"type": "build_start", "name": project.data["display_name"], "run_id": run_id})
                 execute(plan, context, sink)
                 selected = artifacts(context) if callable(artifacts) else artifacts
