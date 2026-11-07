@@ -38,3 +38,20 @@ def require_sudo(ctx, reason: str):
                                     stdout=terminal, stderr=terminal)
     if result.returncode:
         raise BuildError("管理员授权未完成，操作已停止", result.returncode)
+
+
+
+def run_sudo(ctx, reason: str, argv, *, cwd, env=None):
+    """Authorize at point of use, then retain the ticket's controlling session.
+
+    The command still owns a distinct cancellable process group. Password input
+    stays exclusively on /dev/tty during require_sudo; sudo execution is -n.
+    """
+    args = tuple(os.fspath(value) for value in argv)
+    if not args:
+        raise ValueError("privileged command argv must be nonempty")
+    require_sudo(ctx, reason)
+    if os.geteuid() == 0:
+        return ctx.runner.run(args, cwd=cwd, env=env)
+    return ctx.runner.run(("sudo", "-n", "--", *args), cwd=cwd, env=env,
+                          preserve_terminal=True)

@@ -6,9 +6,12 @@ import time
 
 
 class ProcessTree:
-    """Own a child session or a Windows kill-on-close job."""
+    """Own a distinct POSIX child group or Windows kill-on-close job."""
 
-    def __init__(self):
+    def __init__(self, *, preserve_terminal=False):
+        self.preserve_terminal = preserve_terminal
+        if preserve_terminal and os.name != "posix":
+            raise ValueError("preserving a terminal session is supported only on POSIX")
         self.job = None
         if os.name == "nt":
             import ctypes
@@ -49,6 +52,8 @@ class ProcessTree:
             # The bootstrap waits before executing project code, avoiding the
             # assignment race between CreateProcess and AssignProcessToJobObject.
             return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if self.preserve_terminal:
+            return {"process_group": 0}
         return {"start_new_session": True}
 
     def attach(self, process: subprocess.Popen) -> None:

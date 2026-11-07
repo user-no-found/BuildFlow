@@ -70,6 +70,16 @@ buildflow --project /path/to/application/project.json
 
 不安装时，设置 `PYTHONPATH=/path/to/BuildFlow/src` 后可使用 `python3 -m buildflow` 或 Python API。工具的源仓库是 <https://github.com/user-no-found/BuildFlow>；依赖方声明所需版本并显式选择安装版本或本地路径。入口不会自动克隆、更新工具或推断相邻目录。
 
+## 消费项目的构建入口
+
+应用入口只定位已登记工具、转发用户参数并调用构建 API/CLI。源码获取、工具链选择、依赖安装、代码生成、编译和验证都声明为应用步骤，在同一次构建中使用 `ctx.runner` 与 `ctx.activity`；不要在调用 BuildFlow 前执行准备脚本，也不要在导入 adapter 或创建计划时构建。项目锁、日志、进度和失败处理只覆盖进入流水线后的工作，无法追溯保护入口已经执行的命令。大型脚本可以保留内部实现，由步骤通过 runner 调用。
+
+有项目版本的普通入口直接透传 `"$@"`，让共享选版在耗时工作前执行；不要自动注入当前版本为 `--build-version`。显式版本参数供用户或 CI 选择。adapter 在持锁选版后读取项目；上游版本、已安装版本及工具版本保持各自含义。
+
+BuildFlow 不提供 Go、Node 等语言工具链的自动安装或版本选择器。应用的一键构建应在工具链步骤按项目的精确要求选择已验证的环境，必要时采用已授权的官方获取机制，并只向对应子进程传递环境与项目缓存。不能把普通构建变成全局 PATH/profile、系统包或全局语言配置的修改。缺少必要 bootstrap、认证或权限时，在该步骤明确说明原因；提供环境变量覆盖并不等于完成默认自动选择。
+
+接入时同时查阅本文件的初始化、项目声明、选版、动作与 Python API 部分，不能仅复制编译函数。封包格式工具的应用入口还须遵循该工具的 adapter 与发布契约。
+
 ## 项目声明
 
 应用自己的 `project.json` 是身份、构建配置和产物声明的唯一来源。其他工具可增加各自的配置区，BuildFlow 只解释 `buildflow` 和通用身份字段。
@@ -144,6 +154,22 @@ buildflow --project /path/to/project.json --next-version --channel test
 
 `--build-version` 按格式推导类型；如果同时给 `--channel stable|test`，两者必须一致。`--next-version` 使用上述默认规则，省略 channel 时保持待重试候选类型，没有候选时采用选版基线的类型。EOF 从不当作回车默认。版本选择会改变应用项目文件，Git 用户可正常审查此配置变更。
 
+## 浏览器测试环境
+
+浏览器验证使用用户级共享登记 `~/.config/buildflow/browser.json`；设置 `XDG_CONFIG_HOME` 时使用其 `buildflow/browser.json`。它与共享工具 checkout 路径登记相互独立。纯编译、单元或原生生命周期测试不需要加载此依赖。
+
+登记已安装的工具，不执行安装或下载：
+
+```sh
+PYTHONPATH=/path/to/BuildFlow/src python3 -m buildflow.browser --node /path/to/node --playwright /path/to/node_modules/playwright --chromium /path/to/chrome
+```
+
+Playwright 输入可以是包目录或其 package.json，登记后统一为 package.json 绝对路径。共享测试依赖应位于独立的用户工具目录，避免依赖其他应用的源码或可清理缓存。工具校验包含 Node 版本、Playwright 实际加载能力及 Chrome/Chromium 版本；登记失败保留原配置，缺失依赖明确报错。
+
+Python 使用 `from buildflow.browser import resolve_browser`，取得 `tools.node`、`tools.versions` 和 `tools.environment()`。把 environment 传入测试子进程；JavaScript 通过 `BUILDFLOW_BROWSER_RUNTIME` 的文件 URL 导入 `launchBrowser`、`closeBrowser` 或保证 finally 清理的 `withBrowser(options, check)`。用例负责业务断言、浏览器上下文和临时数据。共享启动器使用所选 Chrome，默认 headless，并将传入 env 与测试进程环境合并。
+
+显式 API overrides 优先于 `BUILDFLOW_BROWSER_NODE`、`BUILDFLOW_PLAYWRIGHT_PACKAGE`、`BUILDFLOW_CHROMIUM`，其次为登记值。显式空值或无效工具不会静默回退。选择在本次测试开始时校验，重新登记或覆盖影响后续选择，不修改调用者 shell、系统 PATH 或已启动的测试实例。
+
 ## 工作区、日志和成功结果
 
 一次构建写入以下项目私有目录：
@@ -194,20 +220,24 @@ def compile_target(ctx):
 POSIX 步骤在实际需要 root 权限时调用共享授权方法：
 
 ```python
-from buildflow.privilege import require_sudo
+from buildflow.privilege import run_sudo
 
 def verify_privileged(ctx):
-    require_sudo(ctx, "隔离生命周期验证")
-    run_bounded_root_fixture()
+    run_sudo(ctx, "隔离生命周期验证",
+             ["/usr/bin/python3", "tests/root_fixture.py"], cwd=ctx.project.root)
 ```
 
 `require_sudo` 复用有效的系统授权；需要密码时先输出黄色提示，再由系统 `sudo -v`
 直接在控制终端请求授权。未授权的非交互环境、缺少 sudo、检查超时或授权失败会明确停止。
-它只取得授权，具体 root 命令仍由调用方明确执行；不修改 sudo 策略或使整个构建以 root 运行。
+它只取得当前控制终端会话的授权。执行实际 root 命令时使用 `run_sudo(ctx, reason, argv, *, cwd, env=None)`，该接口先授权，再经共享 Runner 执行 `sudo -n -- <argv>`，复用终端票据，同时创建独立的可取消进程组。普通 Runner 默认创建新会话，会丢失按终端会话绑定的 sudo 票据，不能将 `require_sudo` 后的普通 `runner.run(["sudo", ...])` 当作等价流程。两种方法都不修改 sudo 策略，也不使整个构建以 root 运行。
 
 事件中的 `activity_start/end` 使用同一 `id`，开始事件含 `parent_id/name/target`，结束事件含 `outcome/elapsed`；`activity_status` 含 `activity_id/message`。`command` 和 `command_end` 使用同一 `id/activity_id/label`，结束事件含真实 `returncode/elapsed`，未启动的进程返回码为 `null`。命令摘要跳过已识别的 `nice` / `taskset` 包装，仅显示安全的主程序名和允许的 Go 子命令，不展示其余参数或环境。TTY 不将任意子进程输出转成活动详情；`capture` stdout 只返回调用者并保留在日志和事件中，不回显。非 TTY 的普通命令输出保留可读文本，跨输出块清理终端控制序列。
 
 非零命令退出并不自动意味着构建失败：应用可以捕获预期负向验证的异常。只有逃出构建操作的异常决定最终失败。失败摘要包含阶段、退出码和有界输出尾部，stderr/stdout 各最多 6 行、每行最多末尾 400 个字符；完整诊断仍在日志中。`BuildError.reported` 表示最终错误事件已经交付 UI，外层 CLI 只在它为 false 时打印异常，避免重复摘要。
+
+`preserve_terminal=True` 仅用于需要当前 POSIX 控制终端会话的非交互命令；它保留会话并通过 `process_group=0` 新建独立进程组，stdin 仍为 DEVNULL，输出仍经共享日志。管理员命令优先通过 `run_sudo` 调用。默认调用和 Windows 行为不变。
+
+取消在 POSIX 上终止 runner 拥有的进程组，在 Windows 上终止其 Job。主动脱离这些边界的服务不在自动回收范围内；调用方必须为自建后台服务和夹具提供可靠的关闭机制，包括父验证进程被终止的情况，并验证没有遗留进程、socket 或目录。只依赖普通 finally 不能覆盖进程被信号直接终止的情况。
 
 每次 API 构建使用一个事件写入线程负责日志与 UI，并提供固定频率心跳；`ui(event)` 回调及可选 `ui.close()` 都在该线程调用。结束时排空队列、停止心跳并恢复终端状态。发布前检查事件记录和 UI 故障，故障会阻止发布；发布完成后的显示故障只报告“产物已发布”警告，不将已发布结果伪报为构建失败。底层命令失败时，显示故障不覆盖其真实退出码。
 
@@ -248,11 +278,13 @@ result = build(
 print(result.report)
 ```
 
-`build(project_path, *, steps=None, artifacts=None, metadata=None, ui=None, build_version=None, next_version=False, channel=None, installed_version=None, configure=None)` 返回 `BuildResult(run_id, output, report, metadata)`；output 是项目 `output/`，report 是本次 `.build/<run-id>/report.json`。`steps=None` 使用声明步骤；显式列表替代声明。`declared_steps(project)` 可把已验证声明转为步骤，方便其他包追加自己的步骤。`artifacts` 接受列表或构建结束后调用的 `callable(ctx)`；省略时使用声明产物。
+`build(project_path, *, steps=None, artifacts=None, metadata=None, ui=None, build_version=None, next_version=False, channel=None, installed_version=None, configure=None, prepare=None)` 返回 `BuildResult(run_id, output, report, metadata)`；output 是项目 `output/`，report 是本次 `.build/<run-id>/report.json`。`steps=None` 使用声明步骤；显式列表替代声明。`declared_steps(project)` 可把已验证声明转为步骤，方便其他包追加自己的步骤。`artifacts` 接受列表或构建结束后调用的 `callable(ctx)`；省略时使用声明产物。
 
-`installed_version` 接受严格格式的版本字符串或 `callable(project)`，作为无成功记录时的安装基线；回调返回 `None` 表示未安装并从 `0.0.0` 初始化，省略参数表示未检测。调用发生在项目锁内、adapter 加载前，回调异常保留为错误。`configure(project)` 在持锁、版本写回及重载之后调用，返回包含 `steps/artifacts/metadata` 的字典；依赖项目元数据的 adapter 必须在此回调中创建，以免闭包捕获选择前的版本。`ctx.project` 与 configure 接收同一份本次配置。
+`installed_version` 接受严格格式的版本字符串或 `callable(project)`，作为无成功记录时的安装基线；回调返回 `None` 表示未安装并从 `0.0.0` 初始化，省略参数表示未检测。调用发生在项目锁内、adapter 加载前，回调异常保留为错误。`configure(project)` 在持锁、版本写回及重载之后调用，返回包含 `steps/artifacts/metadata/prepare` 的字典；依赖项目元数据的 adapter 必须在此回调中创建，以免闭包捕获选择前的版本。`ctx.project` 与 configure 接收同一份本次配置。字典中的 `steps/artifacts/prepare` 键覆盖对应 build 参数（包括显式 `None`），缺键时沿用参数；metadata 合并且 configure 的同名键优先。
 
-每个 `Step(name, action)` 的 `action(ctx)` 接收 `Context`：`project`（`path/root/data/config`）、`work`、`output`、`runner`、可写 `metadata`。步骤直接抛出异常即失败。`BuildError(message, exit_code=1)` 保留可报告退出码。`Runner(log_path, sink=None)` 可独立使用；`run(argv, cwd, env=None)` 返回 `Completed`，`capture` 只返回 stdout 字符串，同时仍把两流落盘。runner 不把失败的输出冒充成功结果。
+`prepare` 默认为 `None`，也可为同步 `callable(ctx)->None`。它在版本选择、持久化重载与 configure 之后，Context、工作区、Runner、事件日志和取消信号处理就绪后，在同一项目锁内执行一次，早于构建标题（`build_start`）和全部步骤。适用于构建前输入选择与输入冻结；实际生产、编译和验证仍放在步骤中。prepare 与步骤共享同一 ctx，可在 `ctx.work` 写入私有输入、更新 `ctx.metadata`，同步终端输入使用 `ctx.interaction()`。非法回调、非 `None` 返回及逃出的异常均按统一日志路径失败，不执行后续步骤或发布；取消退出码为 `130` 并恢复信号处理。此时已选择的版本及候选记录保持原有重试语义，不因准备失败或取消回滚。省略 prepare 不增加准备操作。
+
+每个 `Step(name, action)` 的 `action(ctx)` 接收 `Context`：`project`（`path/root/data/config`）、`work`、`output`、`runner`、可写 `metadata`。步骤直接抛出异常即失败。`BuildError(message, exit_code=1)` 保留可报告退出码。`Runner(log_path, sink=None)` 可独立使用；`run(argv, cwd, env=None, *, preserve_terminal=False)` 返回 `Completed`，`capture` 只返回 stdout 字符串，同时仍把两流落盘。runner 不把失败的输出冒充成功结果。
 
 `Terminal(stream=None)` 是独立 callable sink，接受 `build_start`、`step_start`、`output`、`tick`、`step_end`、`build_end`、`error` 事件，不启动进程。各事件字段可从 `contracts`、`pipeline` 和 `api` 的调用查看；自定义 sink 可通过 `build(ui=sink)` 接入，原始日志仍由引擎保留。
 

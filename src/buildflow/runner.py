@@ -34,15 +34,15 @@ class Runner:
         self.sink = sink or (lambda event: None)
         self.activities = activities or Activities(self.sink)
 
-    def run(self, argv, cwd: Path, env=None) -> Completed:
+    def run(self, argv, cwd: Path, env=None, *, preserve_terminal=False) -> Completed:
         """Run a command, failing with its real nonzero exit status."""
-        return self._execute(argv, cwd, env, capture=False)
+        return self._execute(argv, cwd, env, capture=False, preserve_terminal=preserve_terminal)
 
     def capture(self, argv, cwd: Path, env=None) -> str:
         """Capture stdout while stderr and stdout still stream to the log."""
         return self._execute(argv, cwd, env, capture=True).stdout
 
-    def _execute(self, argv, cwd, env, capture):
+    def _execute(self, argv, cwd, env, capture, preserve_terminal=False):
         import json
         args = tuple(os.fspath(arg) for arg in argv)
         if not args or not all(isinstance(arg, str) for arg in args):
@@ -55,7 +55,7 @@ class Runner:
         activity_id = self.activities.current.get()
         self.sink({"type": "command", "id": identity, "activity_id": activity_id,
                    "label": command_label(args), "argv": list(args), "cwd": str(cwd)})
-        tree = ProcessTree()
+        tree = ProcessTree(preserve_terminal=preserve_terminal)
         process = None
         readers = []
         chunks = []
